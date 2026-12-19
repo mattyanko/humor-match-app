@@ -2,8 +2,9 @@ const $ = selector => document.querySelector(selector)
 const stage = $('#stage')
 const sheet = $('#sheet')
 const storageKey = 'banter.demo.v1'
-const pages = {discover:'Discover', likes:'Likes', chats:'Chats'}
+const pages = {discover:'Discover', likes:'Likes', chats:'Chats', humor:'My humor'}
 const icons = {
+  humor:'<circle cx="12" cy="12" r="9.5"/><path d="M7 13q5 8 10 0M8 8v1M14 9q1-2 3 0"/>',
   discover:'<circle cx="12" cy="12" r="9.5"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5z"/>',
   likes:'<path d="M20.7 5.9c-2.6-2.6-6.3-2.1-8.7.7-2.4-2.8-6.1-3.3-8.7-.7-4.3 4.5.9 10 8.7 15 7.8-5 13-10.5 8.7-15Z"/>',
   chats:'<path d="M21.7 11.4c0 5.2-4.4 9-9.7 9-1.7 0-3.5-.4-5-1.2l-5 1.5L3.6 16a8.5 8.5 0 0 1-1.3-4.6C2.3 6.5 6.6 2.7 12 2.7s9.7 3.8 9.7 8.7Z"/><path d="M8 10h8M8 14h5"/>',
@@ -23,25 +24,121 @@ function esc(value){
   return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 }
 const path = p => './images/'+p.id+(p.id==='mira'?'.png':'.jpg')
-const blank = () => ({index:0,answer:'',likes:{},messages:[],name:'Jamie',bio:'Always ready for a bit.',note:'',undo:null})
-let temporary = false
+const ids=profiles.map(p=>p.id)
+const byId=Object.fromEntries(profiles.map(p=>[p.id,p]))
+const blank = () => ({
+  index:0,order:[...ids],round:0,lines:[],picks:{},quiz:[],
+  likes:{},messages:[],name:'Jamie',bio:'Always ready for a bit.',note:'',undo:null
+})
+let temporary=false
 function restore(){
   const initial=blank()
   try {
     const s=JSON.parse(localStorage.getItem(storageKey))
-    if (!s || !Number.isInteger(s.index) || s.index<0 || s.index>profiles.length) return initial
-    for (const key of ['name','bio','answer','note']) if(typeof s[key]!=='string') return initial
-    if (!s.name.trim() || !Array.isArray(s.messages) || s.messages.some(m=>typeof m!=='string')) return initial
-    for(const {id} of profiles){
-      const item=s.likes?.[id]
-      if(item && typeof item.answer==='string' && typeof item.note==='string') initial.likes[id]=item
+    if (!s || !Number.isInteger(s.index) || s.index<0 || s.index>ids.length) return initial
+    if (Array.isArray(s.order) && s.order.length===ids.length && ids.every(id=>s.order.includes(id))) initial.order=s.order
+    initial.index=s.index
+    if(typeof s.name==='string' && s.name.trim())initial.name=s.name
+    if(typeof s.bio==='string')initial.bio=s.bio
+    if(Array.isArray(s.messages))initial.messages=s.messages.filter(m=>typeof m==='string')
+    if(Array.isArray(s.quiz) && s.quiz.length===assessment.length && assessment.every((q,i)=>Number.isInteger(s.quiz[i]) && q.answers[s.quiz[i]]))initial.quiz=s.quiz
+    for(const p of profiles){
+      const item=s.likes?.[p.id]
+      if(item && typeof item.answer==='string' && typeof item.note==='string'){
+        initial.likes[p.id]={answer:item.answer,note:item.note,round:[1,2].includes(item.round)?item.round:0}
+      }
+      p.jokes.forEach((j,i)=>{
+        const key=p.id+i
+        if(j.tags.includes(s.picks?.[key]) && s.picks[key].length===1)initial.picks[key]=s.picks[key]
+      })
     }
-    if (s.undo && s.undo.index===s.index-1 && s.index>0 && typeof s.undo.answer==='string' && typeof s.undo.note==='string') initial.undo=s.undo
-    return {...initial,index:s.index,answer:s.answer,note:s.note,name:s.name,bio:s.bio,messages:s.messages}
-  } catch { return initial }
+    // Earlier demos stored a single answer for the current person.
+    function progress(record){
+      const lines=Array.isArray(record.lines)?record.lines.slice(0,3).map(x=>typeof x==='string'?x:''):[record.answer||''].filter(x=>typeof x==='string')
+      return {index:record.index,lines,round:[1,2].includes(record.round)?record.round:0,note:typeof record.note==='string'?record.note:''}
+    }
+    if(s.index>0 && s.undo?.index===s.index-1) initial.undo=progress(s.undo)
+    return {...initial,...progress(s)}
+  }catch{return initial}
 }
 let state=restore()
 let page='discover'
+const current=()=>byId[state.order[state.index]]
+const tally=tags=>Object.fromEntries(Object.keys(styles).map(k=>[k,tags.filter(t=>t===k).length]))
+function myTags(){
+  return [...Object.values(state.picks),...state.quiz.map((a,i)=>assessment[i].tags[a])]
+}
+function theirTags(p){
+  return [...p.quiz,...p.jokes.map(q=>q.tags[q.pick])]
+}
+// The overlap is the shared area of two normalized histograms.
+function score(p){
+  const mine=myTags(), theirs=theirTags(p)
+  if(!mine.length)return null
+  const a=tally(mine), b=tally(theirs)
+  return Math.round(100*Object.keys(styles).reduce((n,k)=>n+Math.min(a[k]/mine.length,b[k]/theirs.length),0))
+}
+function ranked(people){
+  return [...people].sort((a,b)=>score(b)-score(a))
+}
+function reorder(start){
+  state.order.splice(start,ids.length,...ranked(state.order.slice(start).map(id=>byId[id])).map(p=>p.id))
+}
+let quizStep=0
+let trial=null
+function scoreLabel(p){
+  const n=myTags().length
+  if(!n)return ''
+  return `<span class="fit">${score(p)}% humor overlap${n<4?' · early':''}</span>`
+}
+function humor(){
+  if(trial){
+    const q=assessment[quizStep]
+    return `<section class="test">
+      <div class="kicker"><span class="tag">${icon('spark')} Humor test · ${quizStep+1} of ${assessment.length}</span>
+      <button class="plain" data-action="quit">Cancel</button></div>
+      <progress value="${quizStep+1}" max="${assessment.length}"></progress>
+      <h1>${q.prompt}</h1><p class="hint">Pick the line that makes you laugh.</p>
+      <div class="choices">${q.answers.map((line,i)=>`<button data-action="testpick" class="choice" data-id="${i}" aria-pressed="${trial[quizStep]===i}"><span>${'ABCD'[i]}</span>${line}</button>`).join('')}</div>
+      <div class="actions"><button class="plain" data-action="back" ${quizStep===0?'disabled':''}>Back</button>
+        <button class="primary" data-action="next" ${trial[quizStep]==null?'disabled':''}>${quizStep===assessment.length-1?'See my scores':'Next'}</button></div>
+    </section>`
+  }
+  const tags=myTags()
+  const counts=tally(tags)
+  const sorted=Object.keys(styles).sort((a,b)=>counts[b]-counts[a])
+  const n=tags.length
+  const top=sorted.filter(k=>counts[k]===counts[sorted[0]])
+  return `<section class="report">
+    <div class="summary">
+      <span class="tag">${icon('spark')} My humor</span>
+      <h1>${n?(top.length===1?styles[top[0]]+' leads the way.':'A mix of styles.'):'What makes you laugh?'}</h1>
+      <p class="hint">${n?'Based on '+n+' pick'+(n===1?'':'s')+(n<4?'. Your first few answers can shift these scores a lot.':'. Your next introductions start with the closest humor overlap.'):'Choose your favorite punchlines in six quick scenes or play on Discover. Your choices help sort the lineup.'}</p>
+      ${n?sorted.map(k=>`<div class="stat"><strong>${styles[k]}</strong><span>${counts[k]} of ${n}</span><progress value="${counts[k]}" max="${n}"></progress></div>`).join(''):''}
+      <div class="actions"><button class="primary" data-action="test">${state.quiz.length?'Retake humor test':'Take humor test'}</button>
+      <button class="plain" data-action="discover">Discover</button></div>
+      <details><summary>How the score works</summary>
+      <p>Each preset punchline counts toward one style. We compare the share of each style in your picks with the shares in each person’s nine picks. If you picked 40% deadpan and they picked 30%, that adds 30 points. We add the four shared amounts to get humor overlap.</p>
+      <p>Each joke counts once. Replaying replaces that pick, and retaking the test replaces your six test picks. We leave written answers unscored. The score describes joke preferences only.</p></details>
+    </div>
+    <div class="ranking"><h2>${n?'Closest in humor':'Meet the lineup'}</h2>
+    <p>${n?'Tap a person to compare your styles.':'Your scores will appear as you play.'}</p>
+    ${ranked(profiles).map(p=>`<button class="rank" data-action="profile" data-id="${p.id}"><img src="${path(p)}" alt=""><strong>${p.name}</strong><span>${n?score(p)+'%':'View'}</span>${icon('info')}</button>`).join('')}
+    </div></section>`
+}
+function breakdown(p){
+  if(!p.quiz || !myTags().length)return ''
+  const mine=myTags(),theirs=theirTags(p)
+  const a=tally(mine), b=tally(theirs)
+  return `<details class="breakdown" ${page==='humor'?'open':''}>
+    <summary>${scoreLabel(p)}</summary>
+    <table><thead><tr><th>Humor style</th><th>You</th><th>${p.name}</th></tr></thead><tbody>
+    ${Object.keys(styles).map(k=>`<tr><th>${styles[k]}</th><td>${Math.round(100*a[k]/mine.length)}%</td><td>${Math.round(100*b[k]/theirs.length)}%</td></tr>`).join('')}
+    </tbody></table>
+    <small>Based on ${mine.length} of your picks and ${theirs.length} of ${p.name}’s. Each shared portion adds to your overlap.</small>
+  </details>`
+}
+
 function save(){
   try { localStorage.setItem(storageKey,JSON.stringify(state)) }
   catch {temporary=true}
@@ -82,17 +179,19 @@ function undo(){
   return state.undo?`<button class="plain undo" data-action="undo">${icon('undo')}Undo pass</button>`:''
 }
 function discover(){
-  const p=profiles[state.index]
+  const p=current()
   if(!p) return empty('That’s the whole lineup.', 'Try another punchline or revisit the people you liked.',
     `<button class="primary" data-action="replay">Play again</button><button class="plain" data-action="likes">View likes</button>${undo()}`)
+  const joke=p.jokes[state.round]
+  const answer=state.lines[state.round]
   return `<div class="spread">
     ${portrait(p)}
     <section class="question">
-      <div class="kicker"><span class="tag">${icon('spark')}${p.name}’s prompt</span>${undo()}</div>
-      <h1>${p.prompt}</h1>
-      ${state.answer?reveal(p):`
+      <div class="kicker"><span class="tag">${icon('spark')}${p.name} · Joke ${state.round+1} of 3</span>${undo()}</div>
+      <h1>${joke.prompt}</h1>
+      ${answer?reveal(p,joke,answer):`
         <p class="hint">Pick a punchline to reveal ${p.name}’s answer.</p>
-        <div class="choices">${p.answers.map((line,i)=>`
+        <div class="choices">${joke.answers.map((line,i)=>`
           <button class="choice" data-action="choose" data-id="${i}">
             <span>${'ABC'[i]}</span>${line}
           </button>`).join('')}
@@ -101,21 +200,33 @@ function discover(){
           <button class="plain" data-action="write">${icon('pen')}Write your own</button>
           ${pass()}
         </div>`}
+      ${rounds(p)}
+      <button class="score-link" data-action="humor">${icon('humor')}${scoreLabel(p)||'Find your humor score'}</button>
     </section>
   </div>`
 }
-function comparison(p,answer){
-  const their=p.answers[p.pick]
+function rounds(p){
+  if(!state.lines.some(Boolean))return ''
+  return `<div class="rounds" role="group" aria-label="Jokes with ${p.name}">
+    ${p.jokes.map((q,i)=>`<button data-action="round" data-id="${i}" aria-label="Joke ${i+1}${state.lines[i]?', answered':''}" aria-pressed="${state.round===i}" ${!state.lines[i] && !state.lines[i-1]?'disabled':''}>${i+1}</button>`).join('')}
+    <small>${state.lines.filter((text,i)=>text===p.jokes[i].answers[p.jokes[i].pick]).length} shared · ${state.lines.filter(Boolean).length} played</small>
+  </div>`
+}
+function comparison(p,answer,round){
+  const {answers,pick}=p.jokes[round]
+  const their=answers[pick]
   const same=answer===their
   return `<div class="comparison">
-    <div class="picked"><strong>${same?'You both picked '+ 'ABC'[p.pick]:p.name+' picked '+ 'ABC'[p.pick]}</strong><div>${their}</div></div>
+    <div class="picked"><strong>${same?'You both picked '+ 'ABC'[pick]:p.name+' picked '+ 'ABC'[pick]}</strong><div>${their}</div></div>
     ${same?'':`<div><strong>You picked</strong><div>${esc(answer)}</div></div>`}
   </div>`
 }
-function reveal(p){
-  return `<div class="reveal">${comparison(p,state.answer)}
+function reveal(p,joke,answer){
+  const next=p.jokes.findIndex((_,i)=>!state.lines[i])
+  return `<div class="reveal">${comparison(p,answer,state.round)}
+    ${next<0?'':`<button class="another" data-action="round" data-id="${next}">${icon('spark')}Another joke with ${p.name}</button>`}
     <label for="note">Add a note <span>(optional)</span></label>
-    <textarea id="note" maxlength="300" rows="2" placeholder="${esc(p.opener)}">${esc(state.note)}</textarea>
+    <textarea id="note" maxlength="300" rows="2" placeholder="${esc(joke.opener)}">${esc(state.note)}</textarea>
     <div class="actions">
       <button class="primary" data-action="like">${icon('likes')}${state.likes[p.id]?'Update like':'Like '+p.name}</button>
       ${pass()}
@@ -155,7 +266,7 @@ function chats(){
 }
 function render(focus=true){
   navigation()
-  stage.innerHTML=({discover,likes,chats})[page]()
+  stage.innerHTML=({discover,likes,chats,humor})[page]()
   if(focus)stage.focus({preventScroll:true})
   window.scrollTo(0,0)
   if(page==='chats')$('.messages').scrollTop=$('.messages').scrollHeight
@@ -174,14 +285,20 @@ function profile(p){
     <p class="location">${icon('pin')}${p.area}</p>
     <p>${p.bio}</p>
     <div class="interests">${p.interests.map(i=>`<span>${i}</span>`).join('')}</div>
+    ${breakdown(p)}
     ${like && page==='likes'?`
-      <h3>${p.prompt}</h3>${comparison(p,like.answer)}
+      <h3>${p.jokes[like.round].prompt}</h3>${comparison(p,like.answer,like.round)}
       ${like.note?`<p class="note"><b>Your note</b> ${esc(like.note)}</p>`:''}
       <button class="plain remove" data-action="remove" data-id="${p.id}">Remove like</button>`:''}`)
 }
-function choose(line){
-  state.answer=line
-  state.note=state.likes[profiles[state.index].id]?.note||''
+function choose(line,option){
+  const p=current()
+  const key=p.id+state.round
+  if(option===undefined)delete state.picks[key]
+  else state.picks[key]=p.jokes[state.round].tags[option]
+  if(!state.lines.some(Boolean))state.note=state.likes[p.id]?.note||''
+  state.lines[state.round]=line
+  reorder(state.index+1)
   save()
   render()
   const revealPanel=$('.comparison')
@@ -191,13 +308,15 @@ function choose(line){
     $('.question').scrollIntoView({block:'start'})
 }
 function advance(like){
-  const p=profiles[state.index]
+  const p=current()
   if(like){
-    state.likes[p.id]={answer:state.answer,note:state.note.trim()}
+    state.likes[p.id]={round:state.round,answer:state.lines[state.round],note:state.note.trim()}
     state.undo=null
-  }else state.undo={index:state.index,answer:state.answer,note:state.note}
+  }else state.undo={index:state.index,round:state.round,lines:state.lines,note:state.note}
   state.index++
-  state.answer=state.note=''
+  state.round=0
+  state.lines=[]
+  state.note=''
   save()
   render()
   if(like)notify(p.name+' saved to Likes')
@@ -220,24 +339,60 @@ document.addEventListener('click',event=>{
     render()
     return
   }
-  const p=profiles[state.index]
+  const p=current()
   switch(action){
     case 'close': sheet.close();break
     case 'me': preferences();break
     case 'profile': profile(id===match.id?match:profiles.find(item=>item.id===id));break
-    case 'choose': choose(p.answers[Number(id)]);break
+    case 'choose': choose(p.jokes[state.round].answers[Number(id)],Number(id));break
+    case 'round':
+      state.round=Number(id)
+      save()
+      render()
+      if(window.innerWidth<=760)$('.question').scrollIntoView({block:'start'})
+      break
+    case 'test':
+      trial=[...state.quiz]
+      quizStep=0
+      render()
+      break
+    case 'testpick':
+      trial[quizStep]=Number(id)
+      document.querySelectorAll('[data-action="testpick"]').forEach(b=>b.setAttribute('aria-pressed',String(b===button)))
+      $('[data-action="next"]').disabled=false
+      break
+    case 'back':
+      quizStep--
+      render()
+      break
+    case 'quit':
+      trial=null
+      render()
+      break
+    case 'next':
+      if(quizStep<assessment.length-1)quizStep++
+      else{
+        state.quiz=trial
+        trial=null
+        // Preserve an active exchange. A fresh card can move after the test.
+        reorder(state.index+Number(state.lines.some(Boolean)))
+        save()
+      }
+      render()
+      break
     case 'write':
-      dialog('Write your own',`<p>${p.prompt}</p>
+      dialog('Write your own',`<p>${p.jokes[state.round].prompt}</p>
         <form id="write"><label for="line">Your punchline</label>
           <textarea autofocus rows="3" required maxlength="180" id="line" placeholder="Make it yours…"></textarea>
           <button class="primary" disabled>Show ${p.name}’s pick</button>
         </form>`)
       break
-    case 'like': if(state.answer)advance(true);break
+    case 'like': if(state.lines[state.round])advance(true);break
     case 'pass': advance(false);break
     case 'undo':
       if(state.undo){
         Object.assign(state,state.undo,{undo:null})
+        reorder(state.index+1)
         save()
         render()
       }
@@ -251,16 +406,18 @@ document.addEventListener('click',event=>{
       break
     case 'replay':
       state.index=0
+      state.order=ranked(profiles).map(p=>p.id)
       state.undo=null
       save()
       render()
       break
     case 'reset':
-      dialog('Reset Banter?',`<p>This clears your local profile, likes, answers and chat messages.</p>
+      dialog('Reset Banter?',`<p>This clears your local profile, humor scores, likes, answers and chat messages.</p>
       <div class="actions"><button class="plain" autofocus data-action="me">Cancel</button><button class="primary" data-action="confirm">Reset demo</button></div>`)
       break
     case 'confirm':
       state=blank()
+      trial=null
       save()
       sheet.close()
       page='discover'
